@@ -439,6 +439,281 @@ def mark_order_processing(_id: str) -> None:
     console.print(f"[bold green]Заказ #{_id} взят в обработку[/bold green]")
 
 
+_BACK = object()  # sentinel для "назад" в диалоге выбора склада
+
+
+@dataclass
+class _ProductItem:
+    product_id: int
+    sku: str
+    name: str
+    price: Decimal
+    quantity: int
+
+
+@dataclass
+class _TransferCtx:
+    order_id: int
+    user_id: int
+    to_wh_id: int
+    to_city_id: int
+
+
+def _get_local_stock_qty(conn, warehouse_id: int, product_id: int) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT COALESCE(qty, 0) FROM inventory.stock"
+            " WHERE warehouse_id = %s AND product_id = %s",
+            (warehouse_id, product_id),
+        )
+        row = cur.fetchone()
+    return row[0] if row else 0
+
+
+def _do_reserve_from_local(conn, order_id: int, product_id: int, qty: int, wh_id: int) -> bool:
+    insufficient = False
+    with conn.transaction():
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT qty FROM inventory.stock"
+                " WHERE warehouse_id = %s AND product_id = %s FOR UPDATE",
+                (wh_id, product_id),
+            )
+            row = cur.fetchone()
+            if row is None or row[0] < qty:
+                insufficient = True
+            else:
+                cur.execute(
+                    "INSERT INTO inventory.reserves (order_id, product_id, qty)"
+                    " VALUES (%s, %s, %s)"
+                    " ON CONFLICT (order_id, product_id) DO UPDATE SET qty = EXCLUDED.qty",
+                    (order_id, product_id, qty),
+                )
+                cur.execute(
+                    "UPDATE inventory.stock SET qty = qty - %s"
+                    " WHERE warehouse_id = %s AND product_id = %s",
+                    (qty, wh_id, product_id),
+                )
+    if insufficient:
+        render_error("Количество на складе изменилось, повторите попытку")
+    return not insufficient
+
+
+def _do_reserve_via_transfer(
+    conn, ctx: _TransferCtx, item: _ProductItem, from_wh: tuple,
+) -> bool:
+    from_wh_id, _, _, _, from_city_id = from_wh
+    insufficient = False
+    with conn.transaction():
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO inventory.reserves (order_id, product_id, qty)"
+                " VALUES (%s, %s, 0) ON CONFLICT DO NOTHING",
+                (ctx.order_id, item.product_id),
+            )
+            cur.execute(
+                "SELECT id FROM inventory.reserves"
+                " WHERE order_id = %s AND product_id = %s FOR UPDATE",
+                (ctx.order_id, item.product_id),
+            )
+            reserve_id = cur.fetchone()[0]
+
+            cur.execute(
+                "INSERT INTO inventory.transfers"
+                " (from_city_id, to_city_id, from_warehouse_id, to_warehouse_id)"
+                " VALUES (%s, %s, %s, %s)"
+                " ON CONFLICT (from_warehouse_id, to_warehouse_id) WHERE status = 'planned'"
+                " DO NOTHING",
+                (from_city_id, ctx.to_city_id, from_wh_id, ctx.to_wh_id),
+            )
+            cur.execute(
+                "SELECT id FROM inventory.transfers"
+                " WHERE from_warehouse_id = %s AND to_warehouse_id = %s AND status = 'planned'"
+                " FOR UPDATE",
+                (from_wh_id, ctx.to_wh_id),
+            )
+            transfer_id = cur.fetchone()[0]
+
+            cur.execute(
+                "SELECT qty FROM inventory.stock"
+                " WHERE warehouse_id = %s AND product_id = %s FOR UPDATE",
+                (from_wh_id, item.product_id),
+            )
+            stock_row = cur.fetchone()
+            if stock_row is None or stock_row[0] < item.quantity:
+                insufficient = True
+            else:
+                cur.execute(
+                    "INSERT INTO inventory.transfer_items"
+                    " (transfer_id, product_id, qty, reserve_id, requested_by)"
+                    " VALUES (%s, %s, %s, %s, %s)",
+                    (transfer_id, item.product_id, item.quantity, reserve_id, ctx.user_id),
+                )
+                cur.execute(
+                    "UPDATE inventory.stock SET qty = qty - %s"
+                    " WHERE warehouse_id = %s AND product_id = %s",
+                    (item.quantity, from_wh_id, item.product_id),
+                )
+                cur.execute(
+                    "UPDATE inventory.transfers"
+                    " SET total_amount = total_amount + %s WHERE id = %s",
+                    (item.quantity * item.price, transfer_id),
+                )
+    if insufficient:
+        render_error("Количество на складе изменилось, повторите попытку")
+    return not insufficient
+
+
+def _process_order_item(conn, order: "Order", item: _ProductItem, user_id: int) -> None:
+    """Обрабатывает одну позицию заказа: выбор откуда резервировать."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT city_id FROM catalog.warehouses WHERE id = %s", (order.warehouse_id,)
+        )
+        to_city_id = cur.fetchone()[0]
+
+    while True:
+        local_qty = _get_local_stock_qty(conn, order.warehouse_id, item.product_id)
+        wh_label = _get_warehouse_label(conn, order.warehouse_id)
+        console.print(
+            f"\n[bold cyan]{item.sku} — {item.name}[/bold cyan]"
+            f"  нужно: {item.quantity} шт.,  на складе {wh_label}: {local_qty}"
+        )
+
+        options = []
+        if local_qty >= item.quantity:
+            options.append(("local", f"Зарезервировать со склада {wh_label} ({local_qty} шт.)"))
+        options.append(("other", "Искать на другом складе"))
+
+        action = radiolist_dialog(
+            title=f"{item.sku} — {item.name}",
+            text="Выберите действие:",
+            values=options,
+            default=options[0][0],
+        ).run()
+        if action is None:
+            console.print("[dim]Позиция пропущена[/dim]")
+            return
+
+        if action == "local":
+            if _do_reserve_from_local(
+                conn, order.id, item.product_id, item.quantity, order.warehouse_id
+            ):
+                console.print(f"[green]✓ Зарезервировано {item.quantity} шт.[/green]")
+            return
+
+        # action == "other": поиск склада с нужным количеством
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT w.id, c.name, w.label, s.qty, w.city_id
+                FROM inventory.stock s
+                JOIN catalog.warehouses w ON w.id = s.warehouse_id
+                JOIN catalog.cities c ON c.id = w.city_id
+                WHERE s.product_id = %s AND s.qty >= %s AND w.id != %s
+                AND c.id IN (
+                    SELECT from_city_id FROM inventory.routes WHERE to_city_id = %s
+                )
+                ORDER BY s.qty DESC
+            """, (item.product_id, item.quantity, order.warehouse_id, to_city_id))
+            sources = cur.fetchall()
+
+        if not sources:
+            render_error("Нет складов с достаточным количеством и маршрутом к складу заказа")
+            continue
+
+        src_values: list = [
+            (s, f"{s[1]}{f' ({s[2]})' if s[2] else ''} — {s[3]} шт.") for s in sources
+        ]
+        src_values.append((_BACK, "← Вернуться к предыдущему выбору"))
+
+        selected = radiolist_dialog(
+            title="Выбор склада-источника",
+            text=f"Нужно {item.quantity} шт. Выберите склад:",
+            values=src_values,
+            default=src_values[0][0],
+        ).run()
+
+        if selected is None or selected is _BACK:
+            continue
+
+        ctx = _TransferCtx(
+            order_id=order.id, user_id=user_id,
+            to_wh_id=order.warehouse_id, to_city_id=to_city_id,
+        )
+        if _do_reserve_via_transfer(conn, ctx, item, selected):
+            console.print(
+                f"[green]✓ Добавлено в трансфер со склада "
+                f"{selected[1]}{f' ({selected[2]})' if selected[2] else ''}[/green]"
+            )
+            return
+
+
+@command("process order", "обработать заказ", CATEGORY_ORDERS, _INVENTORY_ONLY)
+def process_order(_id: str) -> None:
+    conn = get_conn()
+    user = auth_user()
+
+    order = _get_order(conn, _id)
+    if order is None:
+        render_error(f"Заказ #{_id} не найден")
+        return
+    if order.status != "processing":
+        render_error(f"Заказ #{_id} не в статусе обработки (статус: {order.status})")
+        return
+    if order.processed_by != user.id:
+        render_error(f"Заказ #{_id} обрабатывается другим менеджером")
+        return
+
+    _render_order(order)
+
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT oi.product_id, p.sku, p.name, p.price, oi.quantity,
+                   COALESCE(r.qty, 0) AS reserved_qty,
+                   EXISTS (
+                       SELECT 1 FROM inventory.transfer_items ti
+                       JOIN inventory.transfers t ON t.id = ti.transfer_id
+                       WHERE ti.reserve_id = r.id AND ti.status != 'received'
+                   ) AS has_pending_transfer
+            FROM sales.order_items oi
+            JOIN catalog.products p ON p.id = oi.product_id
+            LEFT JOIN inventory.reserves r
+                ON r.order_id = oi.order_id AND r.product_id = oi.product_id
+            WHERE oi.order_id = %s
+            ORDER BY oi.id
+        """, (order.id,))
+        items = cur.fetchall()
+
+    for product_id, sku, name, price, quantity, reserved_qty, has_transfer in items:
+        if reserved_qty >= quantity:
+            console.print(f"[dim]✓ {sku} — {name}: уже в резерве[/dim]")
+            continue
+        if has_transfer:
+            console.print(f"[dim]↻ {sku} — {name}: ожидает прибытия трансфера[/dim]")
+            continue
+        _process_order_item(
+            conn, order, _ProductItem(product_id, sku, name, price, quantity), user.id
+        )
+
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT
+                COUNT(*) FILTER (WHERE COALESCE(r.qty, 0) >= oi.quantity) AS done,
+                COUNT(*) AS total
+            FROM sales.order_items oi
+            LEFT JOIN inventory.reserves r
+                ON r.order_id = oi.order_id AND r.product_id = oi.product_id
+            WHERE oi.order_id = %s
+        """, (order.id,))
+        summary = cur.fetchone()
+        done, total = summary if summary else (0, 0)
+
+    if done == total:
+        console.print("\n[bold green]Все товары в резерве![/bold green]")
+    else:
+        console.print(f"\n[yellow]В резерве {done} из {total} позиций[/yellow]")
+
+
 @command("add order", "создать заказ (интерактивно)", CATEGORY_ORDERS, _SALES_ONLY)
 def add_order() -> None:
     conn = get_conn()
