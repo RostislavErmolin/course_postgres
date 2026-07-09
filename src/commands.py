@@ -13,12 +13,14 @@ CATEGORY_PRODUCTS: Final[str] = "ТОВАРЫ"
 CATEGORY_ORDERS: Final[str] = "ЗАКАЗЫ"
 CATEGORY_ROUTES: Final[str] = "МАРШРУТЫ"
 CATEGORY_STOCK: Final[str] = "ОСТАТКИ"
+CATEGORY_TRANSFERS: Final[str] = "ПЕРЕМЕЩЕНИЯ"
 
 CATEGORIES: Final[Sequence[str]] = [
     CATEGORY_PRODUCTS,
     CATEGORY_WAREHOUSES,
     CATEGORY_ROUTES,
     CATEGORY_ORDERS,
+    CATEGORY_TRANSFERS,
     CATEGORY_STOCK,
     CATEGORY_GENERAL,
 ]

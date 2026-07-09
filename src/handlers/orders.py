@@ -393,6 +393,8 @@ def show_order(_id: str) -> None:
 )
 def mark_order_processing(_id: str) -> None:
     conn = get_conn()
+
+    # Первое чтение без блокировки — только для отображения пользователю
     order = _get_order(conn, _id)
     if order is None:
         render_error(f"Заказ с ID {_id} не найден")
@@ -409,11 +411,31 @@ def mark_order_processing(_id: str) -> None:
         console.print("[dim]Отменено[/dim]")
         return
 
+    # После подтверждения — повторное чтение с блокировкой внутри транзакции.
+    # Гарантирует сериализуемость: второй менеджер заблокируется до коммита первого,
+    # увидит status='processing' и получит сообщение об ошибке.
     user = auth_user()
-    conn.execute(
-        "UPDATE sales.orders SET status = 'processing', processed_by = %s WHERE id = %s",
-        (user.id, _id),
-    )
+    already_taken = False
+    with conn.transaction():
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status FROM sales.orders WHERE id = %s FOR UPDATE",
+                (_id,),
+            )
+            row = cur.fetchone()
+            if row is None or row[0] != "new":
+                already_taken = True
+            else:
+                cur.execute(
+                    """UPDATE sales.orders
+                    SET status = 'processing', processed_by = %s
+                    WHERE id = %s""",
+                    (user.id, _id),
+                )
+
+    if already_taken:
+        render_error(f"Заказ #{_id} уже взят в обработку другим менеджером")
+        return
     console.print(f"[bold green]Заказ #{_id} взят в обработку[/bold green]")
 
 
