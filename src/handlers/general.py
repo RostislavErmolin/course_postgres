@@ -1,10 +1,10 @@
 from rich.panel import Panel
 
-from auth import ROLE_CATALOG_MANAGER, ROLE_SALES_MANAGER
+from auth import ROLE_CATALOG_MANAGER, ROLE_SALES_MANAGER, ROLE_INVENTORY_MANAGER, ROLE_WORKER
 from console import console
 from commands import get_commands, CATEGORIES, command, CATEGORY_GENERAL, Command
 
-_ALL_ROLES = [ROLE_CATALOG_MANAGER, ROLE_SALES_MANAGER]
+_ALL_ROLES = [ROLE_CATALOG_MANAGER, ROLE_SALES_MANAGER, ROLE_INVENTORY_MANAGER, ROLE_WORKER]
 
 
 @command("help", "эта справка", CATEGORY_GENERAL, _ALL_ROLES)

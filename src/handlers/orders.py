@@ -9,13 +9,15 @@ from psycopg.rows import class_row
 from rich.panel import Panel
 from rich.table import Table
 
-from auth import ROLE_SALES_MANAGER, auth_user
+from auth import ROLE_SALES_MANAGER, ROLE_INVENTORY_MANAGER, auth_user
 from console import console, render_error
 from db import get_conn
 from validators import NonEmptyValidator, YesNoValidator, ChoiceValidator
 from commands import command, CATEGORY_ORDERS
 
 _SALES_ONLY = [ROLE_SALES_MANAGER]
+_INVENTORY_ONLY = [ROLE_INVENTORY_MANAGER]
+_SALES_AND_INVENTORY = [ROLE_SALES_MANAGER, ROLE_INVENTORY_MANAGER]
 
 
 @dataclass
@@ -26,6 +28,7 @@ class Order:
     created_at: datetime
     warehouse_id: int
     created_by: int
+    processed_by: int | None = None
 
 
 @dataclass
@@ -77,7 +80,13 @@ def _get_username(conn, user_id: int) -> str:
 
 def _get_warehouse_label(conn, warehouse_id: int) -> str:
     with conn.cursor() as cur:
-        cur.execute("SELECT city, label FROM catalog.warehouses WHERE id = %s", (warehouse_id,))
+        cur.execute(
+            """SELECT c.name, w.label
+            FROM catalog.warehouses w
+            JOIN catalog.cities c ON c.id = w.city_id
+            WHERE w.id = %s""",
+            (warehouse_id,),
+        )
         row = cur.fetchone()
         if row:
             return f"{row[0]}{f' ({row[1]})' if row[1] else ''}"
@@ -88,7 +97,10 @@ def _pick_warehouse(default_id: int | None = None) -> int | None:
     conn = get_conn()
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT id, city, label FROM catalog.warehouses ORDER BY is_central DESC, city"
+            """SELECT w.id, c.name, w.label
+            FROM catalog.warehouses w
+            JOIN catalog.cities c ON c.id = w.city_id
+            ORDER BY w.is_central DESC, c.name"""
         )
         warehouses = cur.fetchall()
 
@@ -142,7 +154,6 @@ def _pick_product(excluded_ids: list[int]) -> tuple | None:
 
 
 def _add_order_item_interactive(order_id: int, excluded_ids: list[int]) -> int | None:
-    """Добавляет одну позицию в заказ. Возвращает product_id при успехе."""
     conn = get_conn()
 
     product = _pick_product(excluded_ids)
@@ -175,16 +186,67 @@ def _add_order_item_interactive(order_id: int, excluded_ids: list[int]) -> int |
     return product_id
 
 
-def _render_order_items(order_id: int) -> None:
+def _compute_item_status(
+    order_status: str,
+    reserved_qty: int | None,
+    item_qty: int,
+    delivery_status: str | None,
+    transfer_status: str | None,
+    transfer_from_city: str | None,
+    arriving_at: datetime | None,
+) -> str:
+    if order_status == "new":
+        return "ожидает обработки"
+    if delivery_status == "shipped":
+        return "[bold green]отгружено[/bold green]"
+    if delivery_status is not None:
+        return "[cyan]запланирована отгрузка[/cyan]"
+    if reserved_qty is not None and reserved_qty >= item_qty:
+        return "[yellow]в резерве[/yellow]"
+    if transfer_status is not None:
+        info = f"[blue]в пути из {transfer_from_city}[/blue]"
+        if arriving_at:
+            info += f" (прибытие: {arriving_at.strftime('%d.%m %H:%M')})"
+        return info
+    return "ожидает обработки"
+
+
+def _render_order_items(order: Order) -> None:
     conn = get_conn()
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT p.sku, p.name, oi.price, oi.quantity, oi.price * oi.quantity
+            """SELECT
+                oi.id,
+                p.sku,
+                p.name,
+                oi.price,
+                oi.quantity,
+                r.qty AS reserved_qty,
+                di.status AS delivery_status,
+                (SELECT t.status
+                 FROM inventory.transfer_items ti2
+                 JOIN inventory.transfers t ON t.id = ti2.transfer_id
+                 WHERE ti2.reserve_id = r.id AND ti2.status != 'received'
+                 ORDER BY ti2.id DESC LIMIT 1) AS transfer_status,
+                (SELECT cf.name
+                 FROM inventory.transfer_items ti2
+                 JOIN inventory.transfers t ON t.id = ti2.transfer_id
+                 JOIN catalog.cities cf ON cf.id = t.from_city_id
+                 WHERE ti2.reserve_id = r.id AND ti2.status != 'received'
+                 LIMIT 1) AS transfer_from_city,
+                (SELECT t.arriving_at
+                 FROM inventory.transfer_items ti2
+                 JOIN inventory.transfers t ON t.id = ti2.transfer_id
+                 WHERE ti2.reserve_id = r.id AND ti2.status != 'received'
+                 LIMIT 1) AS arriving_at
             FROM sales.order_items oi
             JOIN catalog.products p ON p.id = oi.product_id
+            LEFT JOIN inventory.reserves r
+                ON r.order_id = oi.order_id AND r.product_id = oi.product_id
+            LEFT JOIN inventory.delivery_items di ON di.reserve_id = r.id
             WHERE oi.order_id = %s
             ORDER BY oi.id""",
-            (order_id,),
+            (order.id,),
         )
         items = cur.fetchall()
 
@@ -198,9 +260,16 @@ def _render_order_items(order_id: int) -> None:
     table.add_column("Цена", style="cyan", min_width=10, justify="right")
     table.add_column("Кол-во", style="white", min_width=8, justify="right")
     table.add_column("Сумма", style="bold", min_width=12, justify="right")
+    table.add_column("Статус", min_width=20)
 
-    for item in items:
-        table.add_row(item[0], item[1], f"{item[2]:.2f} ₽", str(item[3]), f"{item[4]:.2f} ₽")
+    for row in items:
+        _oid, sku, name, price, qty, reserved_qty, del_status, tr_status, tr_city, arriving = row
+        status_str = _compute_item_status(
+            order.status, reserved_qty, qty, del_status, tr_status, tr_city, arriving
+        )
+        table.add_row(
+            sku, name, f"{price:.2f} ₽", str(qty), f"{price * qty:.2f} ₽", status_str
+        )
 
     console.print(table)
 
@@ -217,35 +286,25 @@ def _render_order(order: Order) -> None:
     table.add_row("Создан", order.created_at.strftime("%d.%m.%Y %H:%M"))
     table.add_row("Склад", _get_warehouse_label(conn, order.warehouse_id))
     table.add_row("Автор", _get_username(conn, order.created_by))
+    if order.processed_by:
+        table.add_row("Обработчик", _get_username(conn, order.processed_by))
 
-    panel = Panel(
+    console.print(Panel(
         table,
         expand=False,
         title=f"[bold green]Заказ #{order.id}[/bold green]",
         border_style="green",
-    )
-    console.print(panel)
-    _render_order_items(order.id)
+    ))
+    _render_order_items(order)
 
 
-@command("list orders", "список всех заказов", CATEGORY_ORDERS, _SALES_ONLY)
-def list_orders() -> None:
-    conn = get_conn()
-    table = Table(title="Заказы", show_header=True, header_style="bold cyan")
+def _list_orders_table(rows: list, title: str) -> None:
+    table = Table(title=title, show_header=True, header_style="bold cyan")
     table.add_column("ID", style="dim", width=6, justify="right")
     table.add_column("Статус", style="green", min_width=15)
     table.add_column("Сумма", style="cyan", min_width=12, justify="right")
     table.add_column("Создан", style="yellow", min_width=18)
     table.add_column("Склад", style="magenta", min_width=20)
-
-    with conn.cursor() as cur:
-        cur.execute(
-            """SELECT o.id, o.status, o.total_amount, o.created_at, w.city, w.label
-            FROM sales.orders o
-            JOIN catalog.warehouses w ON w.id = o.warehouse_id
-            ORDER BY o.id DESC"""
-        )
-        rows = cur.fetchall()
 
     for row in rows:
         warehouse = f"{row[4]}{f' ({row[5]})' if row[5] else ''}"
@@ -259,7 +318,64 @@ def list_orders() -> None:
     console.print(table)
 
 
-@command("show order", "информация о заказе", CATEGORY_ORDERS, _SALES_ONLY)
+_ORDERS_SELECT = """
+    SELECT o.id, o.status, o.total_amount, o.created_at, c.name, w.label
+    FROM sales.orders o
+    JOIN catalog.warehouses w ON w.id = o.warehouse_id
+    JOIN catalog.cities c ON c.id = w.city_id
+"""
+
+
+@command("list orders", "список всех заказов", CATEGORY_ORDERS, _SALES_ONLY)
+def list_orders() -> None:
+    conn = get_conn()
+    with conn.cursor() as cur:
+        cur.execute(f"{_ORDERS_SELECT} ORDER BY o.id DESC")
+        rows = cur.fetchall()
+    _list_orders_table(rows, "Заказы")
+
+
+@command("list orders new", "новые заказы (статус: new)", CATEGORY_ORDERS, _INVENTORY_ONLY)
+def list_orders_new() -> None:
+    conn = get_conn()
+    with conn.cursor() as cur:
+        cur.execute(f"{_ORDERS_SELECT} WHERE o.status = 'new' ORDER BY o.created_at")
+        rows = cur.fetchall()
+    if not rows:
+        console.print("[dim]Нет новых заказов[/dim]")
+        return
+    _list_orders_table(rows, "Новые заказы")
+
+
+@command("list orders processing", "заказы в обработке", CATEGORY_ORDERS, _INVENTORY_ONLY)
+def list_orders_processing() -> None:
+    conn = get_conn()
+    with conn.cursor() as cur:
+        cur.execute(f"{_ORDERS_SELECT} WHERE o.status = 'processing' ORDER BY o.created_at")
+        rows = cur.fetchall()
+    if not rows:
+        console.print("[dim]Нет заказов в обработке[/dim]")
+        return
+    _list_orders_table(rows, "Заказы в обработке")
+
+
+@command("list orders my", "мои заказы (взятые в обработку)", CATEGORY_ORDERS, _INVENTORY_ONLY)
+def list_orders_my() -> None:
+    conn = get_conn()
+    user = auth_user()
+    with conn.cursor() as cur:
+        cur.execute(
+            f"{_ORDERS_SELECT} WHERE o.processed_by = %s ORDER BY o.created_at",
+            (user.id,),
+        )
+        rows = cur.fetchall()
+    if not rows:
+        console.print("[dim]У вас нет заказов в обработке[/dim]")
+        return
+    _list_orders_table(rows, "Мои заказы")
+
+
+@command("show order", "информация о заказе", CATEGORY_ORDERS, _SALES_AND_INVENTORY)
 def show_order(_id: str) -> None:
     conn = get_conn()
     order = _get_order(conn, _id)
@@ -267,6 +383,38 @@ def show_order(_id: str) -> None:
         render_error(f"Заказ с ID {_id} не найден")
         return
     _render_order(order)
+
+
+@command(
+    "mark order processing",
+    "взять заказ в обработку",
+    CATEGORY_ORDERS,
+    _INVENTORY_ONLY,
+)
+def mark_order_processing(_id: str) -> None:
+    conn = get_conn()
+    order = _get_order(conn, _id)
+    if order is None:
+        render_error(f"Заказ с ID {_id} не найден")
+        return
+    if order.status != "new":
+        render_error(
+            f"Заказ #{_id} нельзя взять в обработку (статус: {order.status})"
+        )
+        return
+
+    _render_order(order)
+    answer = prompt("Взять заказ в обработку? (y/n, д/н): ", validator=YesNoValidator())
+    if not YesNoValidator.is_yes(answer):
+        console.print("[dim]Отменено[/dim]")
+        return
+
+    user = auth_user()
+    conn.execute(
+        "UPDATE sales.orders SET status = 'processing', processed_by = %s WHERE id = %s",
+        (user.id, _id),
+    )
+    console.print(f"[bold green]Заказ #{_id} взят в обработку[/bold green]")
 
 
 @command("add order", "создать заказ (интерактивно)", CATEGORY_ORDERS, _SALES_ONLY)
@@ -502,4 +650,6 @@ def publish_order(_id: str) -> None:
     conn.execute(
         "UPDATE sales.orders SET status = 'new' WHERE id = %s", (_id,)
     )
-    console.print(f"[bold green]Заказ #{_id} опубликован — статус изменён на 'new'[/bold green]")
+    console.print(
+        f"[bold green]Заказ #{_id} опубликован — статус изменён на 'new'[/bold green]"
+    )
