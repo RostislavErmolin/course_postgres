@@ -10,13 +10,14 @@ class User:
     id: int
     username: str
     role: str
+    warehouse_id: int | None = None
 
 
 def find_user_by_login_and_pass(username: str, password: str) -> User | None:
     conn = get_conn()
     with conn.cursor(row_factory=class_row(User)) as cur:
         cur.execute(
-            """SELECT id, username, role FROM auth.users
+            """SELECT id, username, role, warehouse_id FROM auth.users
             WHERE username = %s AND password = crypt(%s, password)""",
             (username, password),
         )
@@ -27,7 +28,8 @@ def get_user(id_: int) -> User:
     conn = get_conn()
     with conn.cursor(row_factory=class_row(User)) as cur:
         cur.execute(
-            "SELECT id, username, role FROM auth.users WHERE id = %s", (id_,)
+            "SELECT id, username, role, warehouse_id FROM auth.users WHERE id = %s",
+            (id_,),
         )
         user = cur.fetchone()
         if user is None:
